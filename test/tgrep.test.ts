@@ -1,0 +1,258 @@
+/**
+ * Behavioural tests for the tgrep omp plugin.
+ *
+ * They run the real tgrep binary against a temporary fixture repository, so
+ * they are skipped when tgrep is not on PATH. The fixture is removed file by
+ * file: this machine forbids recursive force deletes, test cleanup included.
+ */
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { TgrepError, fnmatch, resolveInside, validateArgs } from "../src/args";
+import { ensureServer, prepare, toRelative } from "../src/service";
+import { runQuery } from "../src/query";
+import tgrepExtension from "../src/index";
+
+const FIXTURE = join(tmpdir(), "omp-tgrep-fixture");
+const FILES: Record<string, string> = {
+	".gitignore": "ignored/\n",
+	"docs/readme.md": "# readme\n",
+	"src/app.ts": "const needle = 1;\nconst other = 2;\n",
+	"src/nested/deep.ts": "export const NEEDLE = 3;\n",
+	"src/util.ts": "function helper() {}\n",
+};
+const DIRS = ["src/nested", "src", "docs"];
+
+const hasTgrep = spawnSync("tgrep", ["--version"], { encoding: "utf8", windowsHide: true }).status === 0;
+const it = hasTgrep ? test : test.skip;
+const ROOT = resolve(import.meta.dir, "..");
+
+beforeAll(() => {
+	for (const [rel, body] of Object.entries(FILES)) {
+		const abs = join(FIXTURE, rel);
+		mkdirSync(dirname(abs), { recursive: true });
+		writeFileSync(abs, body);
+	}
+});
+
+afterAll(() => {
+	for (const rel of Object.keys(FILES)) rmSync(join(FIXTURE, rel), { force: true });
+	for (let attempt = 0; ; attempt += 1) {
+		try {
+			for (const rel of DIRS) rmdirSync(join(FIXTURE, rel));
+			rmdirSync(FIXTURE);
+			return;
+		} catch {
+			// A finishing tgrep child can hold the directory briefly on Windows.
+			if (attempt >= 10) return;
+			Bun.sleepSync(100);
+		}
+	}
+});
+
+describe("argument validation", () => {
+	test("fills documented defaults", () => {
+		const args = validateArgs("search_code", { pattern: "needle" });
+		expect(args).toMatchObject({ pattern: "needle", path: ".", freshness: "indexed", max_results: 100, context_lines: 2, output_mode: "content", literal: true, ignore_case: false, hidden: false, file_types: [], glob: [] });
+		expect(validateArgs("find_files", {}).pattern).toBe("*");
+	});
+
+	test("rejects unknown keys, wrong types and out-of-range values", () => {
+		expect(() => validateArgs("search_code", { pattern: "x", nope: 1 })).toThrow(TgrepError);
+		expect(() => validateArgs("search_code", { pattern: 5 })).toThrow(/Invalid type for pattern/);
+		expect(() => validateArgs("search_code", { pattern: "x", max_results: 1001 })).toThrow(/Out of range/);
+		expect(() => validateArgs("search_code", { pattern: "x", output_mode: "stats" })).toThrow(/Invalid value/);
+		expect(() => validateArgs("search_code", { pattern: "x", glob: Array.from({ length: 101 }, () => "a") })).toThrow(/Invalid list/);
+		expect(() => validateArgs("find_files", {})).not.toThrow();
+	});
+
+	test("resolves paths inside the root only", () => {
+		expect(resolveInside(FIXTURE, "src")).toBe(join(FIXTURE, "src"));
+		expect(() => resolveInside(FIXTURE, "../")).toThrow(/escapes the repository root/);
+		expect(() => resolveInside(FIXTURE, join(FIXTURE, "missing"))).toThrow(/does not exist/);
+	});
+
+	test("matches Python fnmatchcase semantics", () => {
+		expect(fnmatch("src/app.ts", "*.ts")).toBe(true);
+		expect(fnmatch("src/nested/deep.ts", "src/**/*.ts")).toBe(true);
+		// fnmatch has no globstar: "**/x" needs at least one directory level.
+		expect(fnmatch("src/app.ts", "src/**/*.ts")).toBe(false);
+		expect(fnmatch("src/app.ts", "*.rs")).toBe(false);
+		expect(fnmatch("src/app.ts", "*.TS")).toBe(false);
+		expect(fnmatch("a1.ts", "a?.ts")).toBe(true);
+	});
+});
+
+describe("repository and service state", () => {
+	test("keys the cache per (root, flags) and tolerates non-git roots", () => {
+		const prepared = prepare(FIXTURE);
+		expect(prepared.root).toBe(FIXTURE);
+		expect(prepared.flags).toContain("--no-require-git");
+		expect(prepared.indexDir).toContain("tgrep-agent");
+		expect(prepared.indexDir.endsWith(join("index"))).toBe(true);
+	});
+
+	test("uses the git worktree root for a checkout", () => {
+		const prepared = prepare(join(ROOT, "src"));
+		expect(prepared.root).toBe(ROOT);
+		expect(prepared.flags).not.toContain("--no-require-git");
+	});
+
+	test("renders absolute paths relative to the root", () => {
+		expect(toRelative(FIXTURE, join(FIXTURE, "src", "app.ts"))).toBe("src/app.ts");
+		expect(toRelative(FIXTURE, "src/app.ts")).toBe("src/app.ts");
+		expect(toRelative(FIXTURE, join(tmpdir(), "elsewhere.ts"))).toBe(null);
+	});
+
+	it("starts a shared service and routes indexed queries through it", async () => {
+		const prepared = prepare(ROOT);
+		expect(await ensureServer(prepared, 15_000)).toBe(true);
+		expect(await ensureServer(prepared, 1_000)).toBe(true);
+		const { outcome } = await runQuery(prepared, "search_code", {
+			pattern: "tgrepExtension",
+			freshness: "indexed",
+			context_lines: 0,
+		});
+		expect(outcome.search_mode).toBe("indexed_or_scan");
+		expect(outcome.records.map(record => record.path)).toContain("src/index.ts");
+	}, 30_000);
+});
+
+describe("search_code", () => {
+	it("returns matches with relative paths and lines", async () => {
+		const prepared = prepare(FIXTURE);
+		const { args, outcome } = await runQuery(prepared, "search_code", { pattern: "needle", freshness: "current", context_lines: 0 });
+		expect(args.pattern).toBe("needle");
+		expect(outcome.truncated).toBe(false);
+		expect(outcome.search_mode).toBe("current_scan");
+		expect(outcome.records).toEqual([{ path: "src/app.ts", line: 1, text: "const needle = 1;", kind: "match" }]);
+	});
+
+	it("treats the pattern as a regex when literal is false and honours ignore_case", async () => {
+		const prepared = prepare(FIXTURE);
+		const regex = await runQuery(prepared, "search_code", { pattern: "needle\\s*=", literal: false, freshness: "current", context_lines: 0 });
+		expect(regex.outcome.records.map(record => record.path)).toEqual(["src/app.ts"]);
+		const insensitive = await runQuery(prepared, "search_code", { pattern: "needle", ignore_case: true, freshness: "current", context_lines: 0 });
+		expect(insensitive.outcome.records.map(record => record.path).sort()).toEqual(["src/app.ts", "src/nested/deep.ts"]);
+	});
+
+	it("supports files and count output modes", async () => {
+		const prepared = prepare(FIXTURE);
+		const files = await runQuery(prepared, "search_code", { pattern: "needle", output_mode: "files", freshness: "current" });
+		expect(files.outcome.records).toEqual([{ path: "src/app.ts" }]);
+		const counts = await runQuery(prepared, "search_code", { pattern: "const", output_mode: "count", freshness: "current" });
+		expect(counts.outcome.records.map(record => `${record.path}:${record.count}`).sort()).toEqual([
+			"src/app.ts:2",
+			"src/nested/deep.ts:1",
+		]);
+	});
+
+	it("reports truncation instead of failing when max_results is reached", async () => {
+		const prepared = prepare(FIXTURE);
+		const { outcome } = await runQuery(prepared, "search_code", { pattern: "const", max_results: 1, freshness: "current", context_lines: 0 });
+		expect(outcome.records).toHaveLength(1);
+		expect(outcome.truncated).toBe(true);
+	});
+
+	it("fails on a path outside the root", async () => {
+		const prepared = prepare(FIXTURE);
+		await expect(runQuery(prepared, "search_code", { pattern: "needle", path: "../.." })).rejects.toThrow(/escapes the repository root/);
+	});
+
+	it("reports no matches as an empty result, not an error", async () => {
+		const prepared = prepare(FIXTURE);
+		const { outcome } = await runQuery(prepared, "search_code", { pattern: "absent-token", freshness: "current" });
+		expect(outcome.records).toEqual([]);
+		expect(outcome.truncated).toBe(false);
+	});
+});
+
+describe("find_files", () => {
+	it("filters by basename or path glob", async () => {
+		const prepared = prepare(FIXTURE);
+		const base = await runQuery(prepared, "find_files", { pattern: "*.ts", freshness: "current" });
+		expect(base.outcome.records.map(record => record.path).sort()).toEqual(["src/app.ts", "src/nested/deep.ts", "src/util.ts"]);
+		const nested = await runQuery(prepared, "find_files", { pattern: "src/nested/*.ts", freshness: "current" });
+		expect(nested.outcome.records).toEqual([{ path: "src/nested/deep.ts" }]);
+		const everything = await runQuery(prepared, "find_files", { freshness: "current" });
+		expect(everything.outcome.records.map(record => record.path)).toContain("docs/readme.md");
+	});
+});
+
+describe("extension wiring", () => {
+	interface Registered {
+		name: string;
+		parameters: Record<string, unknown>;
+		loadMode?: string;
+		approval?: string;
+		execute(
+			toolCallId: string,
+			params: unknown,
+			signal: AbortSignal | undefined,
+			onUpdate: unknown,
+			ctx: { cwd: string },
+		): Promise<any>;
+	}
+	function load() {
+		const tools = new Map<string, Registered>();
+		const handlers = new Map<string, (event: unknown, ctx: any) => unknown>();
+		const pi = {
+			registerTool(tool: any) {
+				tools.set(tool.name, tool);
+			},
+			on(event: string, handler: (event: unknown, ctx: any) => unknown) {
+				handlers.set(event, handler);
+			},
+			logger: { warn() {} },
+		};
+		tgrepExtension(pi as any);
+		return { tools, handlers };
+	}
+
+	test("registers both top-level read-only tools", () => {
+		const { tools } = load();
+		expect([...tools.keys()].sort()).toEqual(["tgrep_find_files", "tgrep_search_code"]);
+		for (const tool of tools.values()) {
+			expect(tool.loadMode).toBe("essential");
+			expect(tool.approval).toBe("read");
+			expect(tool.parameters.type).toBe("object");
+		}
+	});
+
+	it("executes a search through the registered tool", async () => {
+		const { tools } = load();
+		const result = await tools
+			.get("tgrep_search_code")!
+			.execute("call-1", { pattern: "needle", freshness: "current", context_lines: 0 }, undefined, undefined, {
+				cwd: FIXTURE,
+			});
+		expect(result.content[0].text).toContain("src/app.ts:1:const needle = 1;");
+		expect(result.useless).toBe(false);
+	});
+
+	it("marks an empty result as useless and keeps it out of errors", async () => {
+		const { tools } = load();
+		const result = await tools
+			.get("tgrep_find_files")!
+			.execute("call-2", { pattern: "*.rs", freshness: "current" }, undefined, undefined, { cwd: FIXTURE });
+		expect(result.content[0].text).toContain("no files match");
+		expect(result.useless).toBe(true);
+	});
+
+	test("appends search guidance once per prompt", async () => {
+		const { handlers } = load();
+		const handler = handlers.get("before_agent_start")!;
+		const first = (await handler({}, { getSystemPrompt: () => ["base"] })) as { systemPrompt: string[] };
+		expect(first.systemPrompt[0]).toBe("base");
+		expect(first.systemPrompt[1]).toContain("tgrep_search_code");
+		expect(await handler({}, { getSystemPrompt: () => first.systemPrompt })).toBeUndefined();
+	});
+
+	it("prewarms on session start without throwing", async () => {
+		const { handlers } = load();
+		expect(handlers.has("session_start")).toBe(true);
+		await handlers.get("session_start")!({}, { cwd: ROOT });
+	});
+});

@@ -1,0 +1,160 @@
+/**
+ * omp extension: tgrep's indexed trigram search as two tools.
+ *
+ * Registers `tgrep_search_code` and `tgrep_find_files`, keeps the per-repository
+ * index service warm from session start, and appends short search guidance to
+ * the system prompt. No Python and no MCP bridge: the tools run the `tgrep`
+ * binary that is already on PATH (override with TGREP_BINARY).
+ *
+ * Tool names, parameters, limits and failure behaviour match tgrep's own MCP
+ * adapter, so guidance written for its pi/Codex integrations applies here.
+ */
+import { FIND_SCHEMA, SEARCH_SCHEMA, type SearchArgs, type ToolArgs, type ToolName } from "./args";
+import { type Outcome, ensureServer, prepare } from "./service";
+import { runQuery } from "./query";
+
+/** Minimal slice of omp's ExtensionAPI that this extension uses. */
+interface ContextSlice {
+	cwd?: string;
+	getSystemPrompt?(): string[];
+}
+interface ToolResult {
+	content: { type: "text"; text: string }[];
+	details?: unknown;
+	useless?: boolean;
+}
+interface ToolDefinitionSlice {
+	name: string;
+	label: string;
+	description: string;
+	parameters: Record<string, unknown>;
+	/** Keep the tools top-level instead of parking them in the discoverable pool. */
+	loadMode?: "essential" | "discoverable";
+	/** Read-only searches: no approval prompt. */
+	approval?: "read" | "write" | "exec";
+	execute(
+		toolCallId: string,
+		params: unknown,
+		signal: AbortSignal | undefined,
+		onUpdate: unknown,
+		ctx: ContextSlice,
+	): Promise<ToolResult>;
+}
+interface PiSlice {
+	registerTool(tool: ToolDefinitionSlice): void;
+	on(event: string, handler: (event: unknown, ctx: ContextSlice) => unknown): void;
+	logger?: { warn?(message: string): void };
+}
+
+const GUIDANCE = [
+	"Prefer tgrep_search_code for repository content searches and tgrep_find_files for file lookup.",
+	"Empty results are not errors.",
+	'Use freshness: "current" to verify recent edits; indexed queries may lag filesystem changes.',
+	"Use shell search only if these tools are unavailable or cannot express the query.",
+	"Narrow a truncated query by path, file_types or glob.",
+].join(" ");
+
+const SEARCH_DESCRIPTION =
+	"Search repository contents for symbols, references, implementations or configuration using tgrep's trigram index. " +
+	"Returns repository-relative paths, line numbers and context; literal text by default, regex with literal=false.";
+
+const FIND_DESCRIPTION =
+	"Find repository files by basename or repository-relative path glob, keeping ignore rules intact. " +
+	"Use **/*.rs or *.rs for Rust files.";
+
+export default function tgrepExtension(pi: PiSlice): void {
+	pi.registerTool({
+		name: "tgrep_search_code",
+		label: "tgrep search",
+		description: SEARCH_DESCRIPTION,
+		parameters: SEARCH_SCHEMA,
+		loadMode: "essential",
+		approval: "read",
+		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+			return await runTool("search_code", params, cwdOf(ctx), signal);
+		},
+	});
+
+	pi.registerTool({
+		name: "tgrep_find_files",
+		label: "tgrep find files",
+		description: FIND_DESCRIPTION,
+		parameters: FIND_SCHEMA,
+		loadMode: "essential",
+		approval: "read",
+		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+			return await runTool("find_files", params, cwdOf(ctx), signal);
+		},
+	});
+
+	// Warm the index service so the first search is indexed rather than a scan.
+	// The server outlives the session by design; nothing is shut down here.
+	pi.on("session_start", (_event, ctx) => {
+		void warm(pi, ctx);
+	});
+
+	// `systemPrompt` replaces the prompt, so read the current one and append.
+	pi.on("before_agent_start", (_event, ctx) => {
+		const current = ctx.getSystemPrompt?.() ?? [];
+		if (current.some(part => part.includes("tgrep_search_code"))) return undefined;
+		return { systemPrompt: [...current, GUIDANCE] };
+	});
+}
+
+function cwdOf(ctx: ContextSlice): string {
+	return ctx.cwd && ctx.cwd.length > 0 ? ctx.cwd : process.cwd();
+}
+
+async function warm(pi: PiSlice, ctx: ContextSlice): Promise<void> {
+	try {
+		await ensureServer(prepare(cwdOf(ctx)));
+	} catch (error) {
+		// Prewarming is best effort: a failure only means the first query scans.
+		pi.logger?.warn?.(`tgrep prewarm failed: ${error instanceof Error ? error.message : String(error)}`);
+	}
+}
+
+async function runTool(
+	name: ToolName,
+	rawArgs: unknown,
+	cwd: string,
+	signal?: AbortSignal,
+): Promise<ToolResult> {
+	const prepared = prepare(cwd);
+	const { args, outcome } = await runQuery(prepared, name, rawArgs, signal);
+	return {
+		content: [{ type: "text", text: formatOutcome(name, args, outcome) }],
+		details: outcome,
+		// Zero records carry nothing the next turn can use.
+		useless: outcome.records.length === 0,
+	};
+}
+
+function formatOutcome(name: ToolName, args: ToolArgs, outcome: Outcome): string {
+	const plural = outcome.records.length === 1 ? "" : "s";
+	// search_mode is only "indexed_or_scan" when the warm service answered.
+	const mode = outcome.search_mode === "indexed_or_scan" ? "indexed" : "scan";
+	const noun = name === "find_files" ? `file${plural}` : `record${plural}`;
+	const lines = [
+		outcome.records.length === 0
+			? `${name === "find_files" ? "no files match" : "no matches for"} ${JSON.stringify(args.pattern)} beneath ${args.path} (${mode})`
+			: `${outcome.records.length} ${noun} · ${mode}${outcome.truncated ? " · truncated" : ""}`,
+	];
+	const outputMode = name === "find_files" ? "files" : (args as SearchArgs).output_mode;
+	if (outputMode === "files") {
+		for (const record of outcome.records) lines.push(record.path);
+	} else if (outputMode === "count") {
+		for (const record of outcome.records) lines.push(`${record.path}: ${record.count}`);
+	} else {
+		for (const record of outcome.records) {
+			const separator = record.kind === "context" ? "-" : ":";
+			lines.push(`${record.path}${separator}${record.line}${separator}${record.text ?? ""}`);
+		}
+	}
+	if (outcome.truncated) {
+		lines.push("Output limited; narrow path, file_types or glob. Context rows count toward max_results.");
+	}
+	const warnings = outcome.warnings.trim();
+	if (warnings) lines.push(`tgrep stderr: ${warnings.slice(0, 500)}`);
+	return lines.join("\n");
+}
