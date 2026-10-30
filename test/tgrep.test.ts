@@ -11,7 +11,7 @@ import { mkdirSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { TgrepError, fnmatch, resolveInside, validateArgs } from "../src/args";
-import { ensureServer, prepare, toRelative } from "../src/service";
+import { claimLease, ensureServer, prepare, releaseLeases, serverStatus, toRelative } from "../src/service";
 import { runQuery } from "../src/query";
 import tgrepExtension from "../src/index";
 
@@ -24,6 +24,49 @@ const FILES: Record<string, string> = {
 	"src/util.ts": "function helper() {}\n",
 };
 const DIRS = ["src/nested", "src", "docs"];
+
+/** A killed service releases its Windows directory handles a moment later. */
+async function waitForStop(indexDir: string): Promise<boolean> {
+	for (let attempt = 0; attempt < 40; attempt += 1) {
+		if (!(await serverStatus(indexDir))) return true;
+		Bun.sleepSync(50);
+	}
+	return false;
+}
+
+async function waitForStart(indexDir: string): Promise<boolean> {
+	for (let attempt = 0; attempt < 100; attempt += 1) {
+		if (await serverStatus(indexDir)) return true;
+		Bun.sleepSync(100);
+	}
+	return false;
+}
+
+/** A throwaway repository: the shared fixture stays read-only for other tests. */
+function makeRepo(name: string): string {
+	const repo = join(tmpdir(), name);
+	mkdirSync(repo, { recursive: true });
+	writeFileSync(join(repo, "a.ts"), "const x = 1;\n");
+	return repo;
+}
+
+function removeRepo(repo: string): void {
+	rmSync(join(repo, "a.ts"), { force: true });
+	removeDir(repo);
+}
+
+/** This machine forbids recursive force deletes, so directories go one level. */
+function removeDir(dir: string): void {
+	for (let attempt = 0; ; attempt += 1) {
+		try {
+			rmdirSync(dir);
+			return;
+		} catch {
+			if (attempt >= 20) throw new Error(`cannot remove ${dir}`);
+			Bun.sleepSync(100);
+		}
+	}
+}
 
 const hasTgrep = spawnSync("tgrep", ["--version"], { encoding: "utf8", windowsHide: true }).status === 0;
 const it = hasTgrep ? test : test.skip;
@@ -105,6 +148,38 @@ describe("repository and service state", () => {
 		expect(toRelative(FIXTURE, "src/app.ts")).toBe("src/app.ts");
 		expect(toRelative(FIXTURE, join(tmpdir(), "elsewhere.ts"))).toBe(null);
 	});
+
+	it("stops the service once the last lease is released", async () => {
+		const repo = makeRepo("omp-tgrep-lease");
+		const prepared = prepare(repo);
+		claimLease(prepared.indexDir);
+		expect(await ensureServer(prepared, 15_000)).not.toBeNull();
+		await releaseLeases([prepared.indexDir]);
+		expect(await waitForStop(prepared.indexDir)).toBe(true);
+		// The kill leaves serve.json behind; a later session must still start.
+		claimLease(prepared.indexDir);
+		expect(await ensureServer(prepared, 15_000)).not.toBeNull();
+		await releaseLeases([prepared.indexDir]);
+		expect(await waitForStop(prepared.indexDir)).toBe(true);
+		// Windows keeps the served root locked for as long as the service lives.
+		removeRepo(repo);
+	}, 30_000);
+
+	it("keeps the service while a peer lease is live", async () => {
+		const repo = makeRepo("omp-tgrep-peer");
+		const prepared = prepare(repo);
+		claimLease(prepared.indexDir);
+		expect(await ensureServer(prepared, 15_000)).not.toBeNull();
+		const peer = join(dirname(prepared.indexDir), "leases", `${process.ppid}.json`);
+		mkdirSync(dirname(peer), { recursive: true });
+		writeFileSync(peer, "");
+		await releaseLeases([prepared.indexDir]);
+		expect(await serverStatus(prepared.indexDir)).not.toBeNull();
+		rmSync(peer, { force: true });
+		await releaseLeases([prepared.indexDir]);
+		expect(await waitForStop(prepared.indexDir)).toBe(true);
+		removeRepo(repo);
+	}, 30_000);
 
 	it("starts a shared service and routes indexed queries through it", async () => {
 		const prepared = prepare(ROOT);
@@ -277,4 +352,16 @@ describe("extension wiring", () => {
 		expect(handlers.has("session_start")).toBe(true);
 		await handlers.get("session_start")!({}, { cwd: ROOT });
 	});
+
+	it("stops its service when the session shuts down", async () => {
+		const { handlers } = load();
+		expect(handlers.has("session_shutdown")).toBe(true);
+		const repo = makeRepo("omp-tgrep-shutdown");
+		const prepared = prepare(repo);
+		await handlers.get("session_start")!({}, { cwd: repo });
+		expect(await waitForStart(prepared.indexDir)).toBe(true);
+		await handlers.get("session_shutdown")!({}, { cwd: repo });
+		expect(await waitForStop(prepared.indexDir)).toBe(true);
+		removeRepo(repo);
+	}, 30_000);
 });

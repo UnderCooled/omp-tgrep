@@ -71,13 +71,25 @@ One indexed service is kept per (repository root, index flags):
 
 ```text
 <cache>/tgrep-agent/<key>/index/      index, serve.json, serve.lock
+<cache>/tgrep-agent/<key>/leases/     one lease per live omp process
 <cache>/tgrep-agent/<key>/serve.log   server diagnostics
 ```
 
 `<cache>` is `$XDG_CACHE_HOME`, `%LOCALAPPDATA%` on Windows, else `~/.cache`.
-The server deliberately outlives the session so the next one reuses the index.
 This plugin keeps its own cache key: a pi or Codex install of the same
 repository runs a separate service.
+
+Concurrent sessions share one server, so it outlives any single session. Each
+process writes a lease, refreshes it every 30 s, and removes it on
+`session_shutdown`; the last lease to go stops the server. A live peer's lease
+keeps an exiting session from taking its index, and a lease older than 10
+minutes is treated as a crash and cleaned up.
+
+Stopping the server matters on Windows: `tgrep serve` pins the repository root
+with a directory handle that denies deletion, so a server left running keeps
+the project folder locked. Its working directory is the state directory for
+the same reason. The next session rebuilds the index, which is why the service
+is kept alive across a session switch but not across exits.
 
 ## Development
 

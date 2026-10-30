@@ -11,12 +11,25 @@
  * key is this plugin's own hash of (root, flags): an omp install and a pi or
  * Codex install of the same repository keep separate services.
  *
- * The server intentionally outlives the session (as in tgrep's integration), so
- * later sessions reuse the index instead of rebuilding it.
+ * Sessions share one server, so it outlives any single session. Each process
+ * holds a lease file in <key>/leases/ and the last one to leave stops the
+ * server: on Windows the served root stays locked while a server is alive.
  */
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, mkdirSync, openSync, readFileSync, realpathSync } from "node:fs";
+import {
+	closeSync,
+	mkdirSync,
+	openSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	statSync,
+	unlinkSync,
+	utimesSync,
+	writeFileSync,
+} from "node:fs";
 import { connect } from "node:net";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -111,15 +124,130 @@ export function prepare(cwd: string): Prepared {
 	};
 }
 
+/** How often a live session refreshes its lease. */
+export const LEASE_HEARTBEAT_MS = 30_000;
+/** A lease this old belongs to a session that died without cleaning up. */
+const LEASE_TTL_MS = 10 * 60_000;
+
+function leaseDir(indexDir: string): string {
+	return join(dirname(indexDir), "leases");
+}
+
+function leaseFile(indexDir: string): string {
+	return join(leaseDir(indexDir), `${process.pid}.json`);
+}
+
+function pidAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Records that this process uses the service, so a peer exiting does not stop
+ * it. One file per process: the name is its pid, the mtime its heartbeat.
+ */
+export function claimLease(indexDir: string): void {
+	try {
+		mkdirSync(leaseDir(indexDir), { recursive: true });
+		writeFileSync(leaseFile(indexDir), "");
+	} catch {
+		// Unwritable state directory: the server then simply outlives us.
+	}
+}
+
+/** Refreshes the lease so an exiting peer does not read it as a crash. */
+export function refreshLease(indexDir: string): void {
+	const now = new Date();
+	try {
+		utimesSync(leaseFile(indexDir), now, now);
+	} catch {
+		claimLease(indexDir);
+	}
+}
+
+/** True when another live process holds a lease on this index. */
+function leasedByPeer(indexDir: string): boolean {
+	let names: string[];
+	try {
+		names = readdirSync(leaseDir(indexDir));
+	} catch {
+		return false;
+	}
+	const now = Date.now();
+	let live = false;
+	for (const name of names) {
+		if (!name.endsWith(".json")) continue;
+		const file = join(leaseDir(indexDir), name);
+		const pid = Number(name.slice(0, -".json".length));
+		let mtimeMs: number;
+		try {
+			mtimeMs = statSync(file).mtimeMs;
+		} catch {
+			continue;
+		}
+		if (now - mtimeMs >= LEASE_TTL_MS) {
+			rmSync(file, { force: true });
+			continue;
+		}
+		if (pid !== process.pid && Number.isInteger(pid) && pid > 0 && pidAlive(pid)) live = true;
+	}
+	return live;
+}
+
+/**
+ * Drops this process's leases and stops the service for every index no peer
+ * still holds. tgrep pins the served root with a handle that denies deletion
+ * on Windows, so leaving the server behind keeps the project folder locked.
+ */
+export async function releaseLeases(indexDirs: Iterable<string>): Promise<void> {
+	for (const indexDir of indexDirs) {
+		try {
+			unlinkSync(leaseFile(indexDir));
+		} catch {
+			// No lease of ours: nothing to release.
+		}
+		if (leasedByPeer(indexDir)) continue;
+		// Kill only a server that answers on the recorded port: serve.json
+		// outlives a kill, and its pid may since belong to an unrelated process.
+		if (await serverStatus(indexDir)) stopServer(indexDir);
+	}
+}
+
+/** The running server's serve.json, or empty fields when it is absent or corrupt. */
+function serveInfo(indexDir: string): { pid?: number; port?: number } {
+	try {
+		const info = JSON.parse(readFileSync(join(indexDir, "serve.json"), "utf8")) as { pid?: unknown; port?: unknown };
+		return {
+			pid: typeof info.pid === "number" ? info.pid : undefined,
+			port: typeof info.port === "number" ? info.port : undefined,
+		};
+	} catch {
+		return {};
+	}
+}
+
+/**
+ * Terminates the service recorded in serve.json. Windows turns SIGTERM into
+ * TerminateProcess, so serve.json is left behind; it is ignored by
+ * serverStatus (nothing answers) and overwritten by the next start.
+ */
+export function stopServer(indexDir: string): void {
+	const { pid } = serveInfo(indexDir);
+	if (pid === undefined) return;
+	try {
+		process.kill(pid);
+	} catch {
+		// Already gone.
+	}
+}
+
 /** The running server's /status reply, or null when none is answering. */
 export function serverStatus(indexDir: string, timeoutMs = 300): Promise<Record<string, unknown> | null> {
-	let port: number | undefined;
-	try {
-		const info = JSON.parse(readFileSync(join(indexDir, "serve.json"), "utf8")) as { port?: unknown };
-		if (typeof info.port === "number") port = info.port;
-	} catch {
-		return Promise.resolve(null);
-	}
+	const { port } = serveInfo(indexDir);
 	if (port === undefined) return Promise.resolve(null);
 	return new Promise(resolveStatus => {
 		const socket = connect({ host: "127.0.0.1", port, timeout: timeoutMs });
@@ -199,7 +327,9 @@ function spawnServer(prepared: Prepared): Promise<void> {
 				prepared.binary,
 				["serve", prepared.root, "--index-path", prepared.indexDir, ...prepared.flags],
 				{
-					cwd: prepared.root,
+					// Never the served root: a process's cwd locks that folder on
+					// Windows for as long as the server lives. The root is an argument.
+					cwd: dirname(prepared.indexDir),
 					detached: true,
 					windowsHide: true,
 					stdio: ["ignore", log, log],

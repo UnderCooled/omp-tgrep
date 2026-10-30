@@ -10,13 +10,23 @@
  * adapter, so guidance written for its pi/Codex integrations applies here.
  */
 import { FIND_SCHEMA, SEARCH_SCHEMA, type SearchArgs, type ToolArgs, type ToolName } from "./args";
-import { type Outcome, ensureServer, prepare } from "./service";
+import {
+	LEASE_HEARTBEAT_MS,
+	type Outcome,
+	claimLease,
+	ensureServer,
+	prepare,
+	refreshLease,
+	releaseLeases,
+} from "./service";
 import { runQuery } from "./query";
 
 /** Minimal slice of omp's ExtensionAPI that this extension uses. */
 interface ContextSlice {
 	cwd?: string;
 	getSystemPrompt?(): string[];
+	/** Auto-cleared on session_shutdown; used for the lease heartbeat. */
+	setInterval?(callback: () => void, ms?: number): unknown;
 }
 interface ToolResult {
 	content: { type: "text"; text: string }[];
@@ -71,7 +81,7 @@ export default function tgrepExtension(pi: PiSlice): void {
 		loadMode: "essential",
 		approval: "read",
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-			return await runTool("search_code", params, cwdOf(ctx), signal);
+			return await runTool("search_code", params, ctx, signal);
 		},
 	});
 
@@ -83,15 +93,17 @@ export default function tgrepExtension(pi: PiSlice): void {
 		loadMode: "essential",
 		approval: "read",
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-			return await runTool("find_files", params, cwdOf(ctx), signal);
+			return await runTool("find_files", params, ctx, signal);
 		},
 	});
 
 	// Warm the index service so the first search is indexed rather than a scan.
-	// The server outlives the session by design; nothing is shut down here.
 	pi.on("session_start", (_event, ctx) => {
 		void warm(pi, ctx);
 	});
+
+	// Peers share the server, so only the last session to leave stops it.
+	pi.on("session_shutdown", () => releaseLeases(leased));
 
 	// `systemPrompt` replaces the prompt, so read the current one and append.
 	pi.on("before_agent_start", (_event, ctx) => {
@@ -105,9 +117,28 @@ function cwdOf(ctx: ContextSlice): string {
 	return ctx.cwd && ctx.cwd.length > 0 ? ctx.cwd : process.cwd();
 }
 
+/** Index directories this process holds a lease on, released at shutdown. */
+const leased = new Set<string>();
+
+/**
+ * Claims the service for this process and keeps the lease fresh. Without the
+ * heartbeat, an exiting peer would read a live session as a crash after the TTL.
+ */
+function lease(indexDir: string, ctx: ContextSlice): void {
+	if (leased.has(indexDir)) {
+		refreshLease(indexDir);
+		return;
+	}
+	claimLease(indexDir);
+	leased.add(indexDir);
+	ctx.setInterval?.(() => refreshLease(indexDir), LEASE_HEARTBEAT_MS);
+}
+
 async function warm(pi: PiSlice, ctx: ContextSlice): Promise<void> {
 	try {
-		await ensureServer(prepare(cwdOf(ctx)));
+		const prepared = prepare(cwdOf(ctx));
+		lease(prepared.indexDir, ctx);
+		await ensureServer(prepared);
 	} catch (error) {
 		// Prewarming is best effort: a failure only means the first query scans.
 		pi.logger?.warn?.(`tgrep prewarm failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -117,10 +148,11 @@ async function warm(pi: PiSlice, ctx: ContextSlice): Promise<void> {
 async function runTool(
 	name: ToolName,
 	rawArgs: unknown,
-	cwd: string,
+	ctx: ContextSlice,
 	signal?: AbortSignal,
 ): Promise<ToolResult> {
-	const prepared = prepare(cwd);
+	const prepared = prepare(cwdOf(ctx));
+	lease(prepared.indexDir, ctx);
 	const { args, outcome } = await runQuery(prepared, name, rawArgs, signal);
 	return {
 		content: [{ type: "text", text: formatOutcome(name, args, outcome) }],
