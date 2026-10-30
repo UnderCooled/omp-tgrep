@@ -132,8 +132,11 @@ async function runTool(
 
 function formatOutcome(name: ToolName, args: ToolArgs, outcome: Outcome): string {
 	const plural = outcome.records.length === 1 ? "" : "s";
-	// search_mode is only "indexed_or_scan" when the warm service answered.
-	const mode = outcome.search_mode === "indexed_or_scan" ? "indexed" : "scan";
+	// A warm server whose index is still building makes tgrep scan internally,
+	// so claim "indexed" only once the index is complete.
+	let mode: string;
+	if (outcome.search_mode === "current_scan") mode = "scan";
+	else mode = outcome.index_ready ? "indexed" : "indexed or scan";
 	const noun = name === "find_files" ? `file${plural}` : `record${plural}`;
 	const lines = [
 		outcome.records.length === 0
@@ -152,7 +155,15 @@ function formatOutcome(name: ToolName, args: ToolArgs, outcome: Outcome): string
 		}
 	}
 	if (outcome.truncated) {
-		lines.push("Output limited; narrow path, file_types or glob. Context rows count toward max_results.");
+		// find_files has no file_types, glob or context rows, and files/count
+		// modes never emit context rows: only content mode mentions them.
+		if (name === "find_files") {
+			lines.push("Output limited; narrow path or pattern.");
+		} else if (outputMode === "content") {
+			lines.push("Output limited; narrow path, file_types or glob. Context rows count toward max_results.");
+		} else {
+			lines.push("Output limited; narrow path, file_types or glob.");
+		}
 	}
 	const warnings = outcome.warnings.trim();
 	if (warnings) lines.push(`tgrep stderr: ${warnings.slice(0, 500)}`);

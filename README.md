@@ -60,7 +60,9 @@ tool and overrides nothing.
 - No match is a successful, empty result - not an error. Invalid arguments and
   unreadable paths are errors.
 - Queries time out after 30 seconds; cancelling kills the CLI child.
-- The response reports the mode: `indexed` when the warm service answered,
+- The response reports the mode: `indexed` when the warm service answered from
+  a finished index, `indexed or scan` while that index is still building (tgrep
+  falls back to scanning internally and says so on its own stderr line), and
   `scan` when the filesystem was searched directly.
 
 ## Service state

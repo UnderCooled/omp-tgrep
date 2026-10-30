@@ -108,8 +108,8 @@ describe("repository and service state", () => {
 
 	it("starts a shared service and routes indexed queries through it", async () => {
 		const prepared = prepare(ROOT);
-		expect(await ensureServer(prepared, 15_000)).toBe(true);
-		expect(await ensureServer(prepared, 1_000)).toBe(true);
+		expect(await ensureServer(prepared, 15_000)).not.toBeNull();
+		expect(await ensureServer(prepared, 1_000)).not.toBeNull();
 		const { outcome } = await runQuery(prepared, "search_code", {
 			pattern: "tgrepExtension",
 			freshness: "indexed",
@@ -239,6 +239,28 @@ describe("extension wiring", () => {
 			.execute("call-2", { pattern: "*.rs", freshness: "current" }, undefined, undefined, { cwd: FIXTURE });
 		expect(result.content[0].text).toContain("no files match");
 		expect(result.useless).toBe(true);
+	});
+
+	it("tailors the truncation hint to the tool and output mode", async () => {
+		const { tools } = load();
+		const run = async (name: string, params: Record<string, unknown>) =>
+			(await tools
+				.get(name)!
+				.execute("call-trunc", { ...params, max_results: 1, freshness: "current" }, undefined, undefined, { cwd: FIXTURE }))
+				.content[0].text;
+
+		// find_files has no file_types, glob or context rows to narrow by.
+		const found = await run("tgrep_find_files", { pattern: "*.ts" });
+		expect(found).toContain("Output limited; narrow path or pattern.");
+		expect(found).not.toContain("file_types");
+		expect(found).not.toContain("Context rows");
+
+		// Only content mode emits context rows.
+		const content = await run("tgrep_search_code", { pattern: "const", context_lines: 0 });
+		expect(content).toContain("Context rows count toward max_results.");
+		const files = await run("tgrep_search_code", { pattern: "const", output_mode: "files" });
+		expect(files).toContain("narrow path, file_types or glob.");
+		expect(files).not.toContain("Context rows");
 	});
 
 	test("appends search guidance once per prompt", async () => {

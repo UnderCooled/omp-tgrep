@@ -34,6 +34,8 @@ export interface Outcome {
 	records: OutputRecord[];
 	truncated: boolean;
 	search_mode: "indexed_or_scan" | "current_scan";
+	/** The warm index is fully built; tgrep answers from it instead of scanning. */
+	index_ready: boolean;
 	warnings: string;
 }
 
@@ -159,10 +161,15 @@ const starting = new Map<string, Promise<void>>();
 
 /**
  * Ensures an indexed service answers for this index directory, waiting up to
- * `waitMs` for a cold start. A false result is not fatal: the query scans.
+ * `waitMs` for a cold start. Returns its /status reply, or null when nothing
+ * answers — not fatal, the query scans instead.
  */
-export async function ensureServer(prepared: Prepared, waitMs = START_WAIT_MS): Promise<boolean> {
-	if (await serverStatus(prepared.indexDir)) return true;
+export async function ensureServer(
+	prepared: Prepared,
+	waitMs = START_WAIT_MS,
+): Promise<Record<string, unknown> | null> {
+	const answered = await serverStatus(prepared.indexDir);
+	if (answered) return answered;
 	let inflight = starting.get(prepared.indexDir);
 	if (!inflight) {
 		inflight = spawnServer(prepared);
@@ -171,8 +178,9 @@ export async function ensureServer(prepared: Prepared, waitMs = START_WAIT_MS): 
 	}
 	const deadline = Date.now() + waitMs;
 	for (;;) {
-		if (await serverStatus(prepared.indexDir)) return true;
-		if (Date.now() >= deadline) return false;
+		const status = await serverStatus(prepared.indexDir);
+		if (status) return status;
+		if (Date.now() >= deadline) return null;
 		await new Promise(done => setTimeout(done, START_POLL_MS));
 	}
 }

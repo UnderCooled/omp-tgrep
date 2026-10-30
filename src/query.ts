@@ -28,10 +28,14 @@ export async function runQuery(
 	const args = validateArgs(name, rawArgs);
 	if (signal?.aborted) throw new TgrepError("Search cancelled");
 	// A cold or unreachable service is not an error: the query scans instead.
-	const useIndex = args.freshness === "indexed" && (await ensureServer(prepared));
+	const status = args.freshness === "indexed" ? await ensureServer(prepared) : null;
+	const useIndex = status !== null;
+	// tgrep falls back to a scan while the index is still building or its
+	// hidden-file coverage is incomplete, so only trust a finished build.
+	const indexReady = status !== null && status.indexing === false && status.hidden_complete === true;
 	const searchMode = useIndex ? "indexed_or_scan" : "current_scan";
 	const command = buildCommand(prepared, name, args, useIndex);
-	const outcome = await collect(prepared, name, args, command, searchMode, signal);
+	const outcome = await collect(prepared, name, args, command, searchMode, indexReady, signal);
 	return { args, outcome };
 }
 
@@ -41,6 +45,7 @@ async function collect(
 	args: ToolArgs,
 	command: string[],
 	searchMode: "indexed_or_scan" | "current_scan",
+	indexReady: boolean,
 	signal?: AbortSignal,
 ): Promise<Outcome> {
 	const filesMode = name === "find_files" || (args as SearchArgs).output_mode === "files";
@@ -124,6 +129,7 @@ async function collect(
 				records,
 				truncated,
 				search_mode: searchMode,
+				index_ready: indexReady,
 				warnings,
 			});
 		};
