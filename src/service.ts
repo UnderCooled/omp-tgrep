@@ -133,8 +133,8 @@ function leaseDir(indexDir: string): string {
 	return join(dirname(indexDir), "leases");
 }
 
-function leaseFile(indexDir: string): string {
-	return join(leaseDir(indexDir), `${process.pid}.json`);
+function leaseFile(indexDir: string, owner: string): string {
+	return join(leaseDir(indexDir), `${owner}.json`);
 }
 
 function pidAlive(pid: number): boolean {
@@ -147,42 +147,44 @@ function pidAlive(pid: number): boolean {
 }
 
 /**
- * Records that this process uses the service, so a peer exiting does not stop
- * it. One file per process: the name is its pid, the mtime its heartbeat.
+ * Records that this session uses the service, so a peer exiting does not stop
+ * it. The file name is the session id (two sessions of one process stay
+ * distinct); its body records the pid, so a process that died is cleaned up
+ * at once instead of after the TTL.
  */
-export function claimLease(indexDir: string): void {
+export function claimLease(indexDir: string, owner: string): void {
 	try {
 		mkdirSync(leaseDir(indexDir), { recursive: true });
-		writeFileSync(leaseFile(indexDir), "");
+		writeFileSync(leaseFile(indexDir, owner), JSON.stringify({ pid: process.pid }));
 	} catch {
 		// Unwritable state directory: the server then simply outlives us.
 	}
 }
 
 /** Refreshes the lease so an exiting peer does not read it as a crash. */
-export function refreshLease(indexDir: string): void {
+export function refreshLease(indexDir: string, owner: string): void {
 	const now = new Date();
 	try {
-		utimesSync(leaseFile(indexDir), now, now);
+		utimesSync(leaseFile(indexDir, owner), now, now);
 	} catch {
-		claimLease(indexDir);
+		claimLease(indexDir, owner);
 	}
 }
 
-/** True when another live process holds a lease on this index. */
-function leasedByPeer(indexDir: string): boolean {
+/** True when another live session holds a lease on this index. */
+function leasedByPeer(indexDir: string, owner: string): boolean {
+	const dir = leaseDir(indexDir);
 	let names: string[];
 	try {
-		names = readdirSync(leaseDir(indexDir));
+		names = readdirSync(dir);
 	} catch {
 		return false;
 	}
 	const now = Date.now();
 	let live = false;
 	for (const name of names) {
-		if (!name.endsWith(".json")) continue;
-		const file = join(leaseDir(indexDir), name);
-		const pid = Number(name.slice(0, -".json".length));
+		if (!name.endsWith(".json") || name === `${owner}.json`) continue;
+		const file = join(dir, name);
 		let mtimeMs: number;
 		try {
 			mtimeMs = statSync(file).mtimeMs;
@@ -193,37 +195,56 @@ function leasedByPeer(indexDir: string): boolean {
 			rmSync(file, { force: true });
 			continue;
 		}
-		if (pid !== process.pid && Number.isInteger(pid) && pid > 0 && pidAlive(pid)) live = true;
+		// The pid separates a session whose process died from one that merely
+		// stopped heartbeating; two sessions of one process share the pid.
+		let pid: unknown;
+		try {
+			const lease: unknown = JSON.parse(readFileSync(file, "utf8"));
+			if (lease !== null && typeof lease === "object" && "pid" in lease) pid = lease.pid;
+		} catch {
+			// An unreadable or legacy lease is judged by its heartbeat alone.
+		}
+		if (typeof pid === "number" && !pidAlive(pid)) {
+			rmSync(file, { force: true });
+			continue;
+		}
+		live = true;
 	}
 	return live;
 }
 
 /**
- * Drops this process's leases and stops the service for every index no peer
+ * Drops this session's leases and stops the service for every index no peer
  * still holds. tgrep pins the served root with a handle that denies deletion
  * on Windows, so leaving the server behind keeps the project folder locked.
  */
-export async function releaseLeases(indexDirs: Iterable<string>): Promise<void> {
+export async function releaseLeases(indexDirs: Iterable<string>, owner: string): Promise<void> {
 	for (const indexDir of indexDirs) {
 		try {
-			unlinkSync(leaseFile(indexDir));
+			unlinkSync(leaseFile(indexDir, owner));
 		} catch {
 			// No lease of ours: nothing to release.
 		}
-		if (leasedByPeer(indexDir)) continue;
-		// Kill only a server that answers on the recorded port: serve.json
-		// outlives a kill, and its pid may since belong to an unrelated process.
+		if (leasedByPeer(indexDir, owner)) continue;
+		// Kill only a server that answers on the recorded port with the recorded
+		// instance: serve.json outlives a kill, and its pid may since belong to an
+		// unrelated process.
 		if (await serverStatus(indexDir)) stopServer(indexDir);
 	}
 }
 
 /** The running server's serve.json, or empty fields when it is absent or corrupt. */
-function serveInfo(indexDir: string): { pid?: number; port?: number } {
+function serveInfo(indexDir: string): { pid?: number; port?: number; instance?: string } {
 	try {
-		const info = JSON.parse(readFileSync(join(indexDir, "serve.json"), "utf8")) as { pid?: unknown; port?: unknown };
+		const info = JSON.parse(readFileSync(join(indexDir, "serve.json"), "utf8")) as {
+			pid?: unknown;
+			port?: unknown;
+			instance?: unknown;
+		};
 		return {
 			pid: typeof info.pid === "number" ? info.pid : undefined,
 			port: typeof info.port === "number" ? info.port : undefined,
+			instance: typeof info.instance === "string" ? info.instance : undefined,
 		};
 	} catch {
 		return {};
@@ -247,42 +268,54 @@ export function stopServer(indexDir: string): void {
 
 /** The running server's /status reply, or null when none is answering. */
 export function serverStatus(indexDir: string, timeoutMs = 300): Promise<Record<string, unknown> | null> {
-	const { port } = serveInfo(indexDir);
+	const { pid, port, instance } = serveInfo(indexDir);
 	if (port === undefined) return Promise.resolve(null);
-	return new Promise(resolveStatus => {
-		const socket = connect({ host: "127.0.0.1", port, timeout: timeoutMs });
-		let buffer = "";
-		let settled = false;
-		const finish = (value: Record<string, unknown> | null) => {
-			if (settled) return;
-			settled = true;
-			socket.destroy();
-			resolveStatus(value);
-		};
-		socket.setTimeout(timeoutMs, () => finish(null));
-		socket.on("error", () => finish(null));
-		socket.on("close", () => finish(null));
-		socket.on("connect", () => socket.write('{"jsonrpc":"2.0","id":1,"method":"status"}\n'));
-		socket.on("data", chunk => {
-			buffer += chunk.toString("utf8");
-			const newline = buffer.indexOf("\n");
-			if (newline === -1) {
-				if (buffer.length > 65_536) finish(null);
-				return;
-			}
-			try {
-				const reply = JSON.parse(buffer.slice(0, newline)) as { jsonrpc?: unknown; id?: unknown; result?: unknown };
-				const result = reply.result as { num_files?: unknown } | undefined;
-				if (reply.jsonrpc === "2.0" && reply.id === 1 && typeof result?.num_files === "number") {
-					finish(reply.result as Record<string, unknown>);
+	// A stale record can outlive its server; never query or kill a reused port.
+	if (pid !== undefined && !pidAlive(pid)) return Promise.resolve(null);
+	const { promise, resolve: resolveStatus } = Promise.withResolvers<Record<string, unknown> | null>();
+	const socket = connect({ host: "127.0.0.1", port, timeout: timeoutMs });
+	let buffer = "";
+	let settled = false;
+	const finish = (value: Record<string, unknown> | null): void => {
+		if (settled) return;
+		settled = true;
+		socket.destroy();
+		resolveStatus(value);
+	};
+	socket.setTimeout(timeoutMs, () => finish(null));
+	socket.on("error", () => finish(null));
+	socket.on("close", () => finish(null));
+	socket.on("connect", () => socket.write('{"jsonrpc":"2.0","id":1,"method":"status"}\n'));
+	socket.on("data", chunk => {
+		buffer += chunk.toString("utf8");
+		const newline = buffer.indexOf("\n");
+		if (newline === -1) {
+			if (buffer.length > 65_536) finish(null);
+			return;
+		}
+		try {
+			const reply = JSON.parse(buffer.slice(0, newline)) as {
+				jsonrpc?: unknown;
+				id?: unknown;
+				instance?: unknown;
+				result?: Record<string, unknown>;
+			};
+			if (reply.jsonrpc === "2.0" && reply.id === 1 && typeof reply.result?.num_files === "number") {
+				// tgrep stamps every reply with the instance that wrote
+				// serve.json; a mismatch means the port was reused.
+				if (instance !== undefined && reply.instance !== instance) {
+					finish(null);
 					return;
 				}
-			} catch {
-				// Fall through: an unparsable reply means this port is not our server.
+				finish(reply.result as Record<string, unknown>);
+				return;
 			}
-			finish(null);
-		});
+		} catch {
+			// Fall through: an unparsable reply means this port is not our server.
+		}
+		finish(null);
 	});
+	return promise;
 }
 
 const starting = new Map<string, Promise<void>>();

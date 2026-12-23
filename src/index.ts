@@ -21,17 +21,22 @@ import {
 } from "./service";
 import { runQuery } from "./query";
 
-/** Minimal slice of omp's ExtensionAPI that this extension uses. */
+/** Minimal slice of omp's ExtensionContext that this extension uses. */
 interface ContextSlice {
-	cwd?: string;
-	getSystemPrompt?(): string[];
-	/** Auto-cleared on session_shutdown; used for the lease heartbeat. */
-	setInterval?(callback: () => void, ms?: number): unknown;
+	cwd: string;
+	getSystemPrompt(): string[];
+	/** Identifies the session for lease files, so two sessions of one process stay distinct. */
+	sessionManager: { getSessionId(): string };
+	/** Managed timer: unref'd and auto-cleared on session_shutdown. */
+	setInterval(callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]): Timer;
 }
+/** Minimal slice of omp's AgentToolResult. */
 interface ToolResult {
 	content: { type: "text"; text: string }[];
 	details?: unknown;
+	isError?: boolean;
 	useless?: boolean;
+	noop?: boolean;
 }
 interface ToolDefinitionSlice {
 	name: string;
@@ -49,6 +54,9 @@ interface ToolDefinitionSlice {
 		onUpdate: unknown,
 		ctx: ContextSlice,
 	): Promise<ToolResult>;
+}
+interface BeforeAgentStartEventSlice {
+	systemPrompt: string[];
 }
 interface PiSlice {
 	registerTool(tool: ToolDefinitionSlice): void;
@@ -73,6 +81,25 @@ const FIND_DESCRIPTION =
 	"Use **/*.rs or *.rs for Rust files.";
 
 export default function tgrepExtension(pi: PiSlice): void {
+	/** Index directories this session holds a lease on, released at shutdown. */
+	const leased = new Set<string>();
+	/** The omp session id, or the process id when the host reports none. */
+	const sessionId = (ctx: ContextSlice): string => ctx.sessionManager.getSessionId() || String(process.pid);
+	/**
+	 * Claims the service for this session and keeps the lease fresh. Without the
+	 * heartbeat, an exiting peer would read a live session as a crash after the TTL.
+	 */
+	const lease = (indexDir: string, ctx: ContextSlice): void => {
+		const owner = sessionId(ctx);
+		if (leased.has(indexDir)) {
+			refreshLease(indexDir, owner);
+			return;
+		}
+		claimLease(indexDir, owner);
+		leased.add(indexDir);
+		ctx.setInterval(() => refreshLease(indexDir, owner), LEASE_HEARTBEAT_MS);
+	};
+
 	pi.registerTool({
 		name: "tgrep_search_code",
 		label: "tgrep search",
@@ -81,7 +108,7 @@ export default function tgrepExtension(pi: PiSlice): void {
 		loadMode: "essential",
 		approval: "read",
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-			return await runTool("search_code", params, ctx, signal);
+			return runTool("search_code", params, ctx, signal, lease);
 		},
 	});
 
@@ -93,50 +120,32 @@ export default function tgrepExtension(pi: PiSlice): void {
 		loadMode: "essential",
 		approval: "read",
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-			return await runTool("find_files", params, ctx, signal);
+			return runTool("find_files", params, ctx, signal, lease);
 		},
 	});
 
 	// Warm the index service so the first search is indexed rather than a scan.
 	pi.on("session_start", (_event, ctx) => {
-		void warm(pi, ctx);
+		void warm(pi, ctx, lease);
 	});
 
 	// Peers share the server, so only the last session to leave stops it.
-	pi.on("session_shutdown", () => releaseLeases(leased));
+	pi.on("session_shutdown", (_event, ctx) => {
+		releaseLeases(leased, sessionId(ctx));
+	});
 
-	// `systemPrompt` replaces the prompt, so read the current one and append.
-	pi.on("before_agent_start", (_event, ctx) => {
-		const current = ctx.getSystemPrompt?.() ?? [];
+	// Handlers chain from the current base prompt; `systemPrompt` replaces it.
+	pi.on("before_agent_start", (event, ctx) => {
+		const { systemPrompt } = event as BeforeAgentStartEventSlice;
+		const current = systemPrompt ?? ctx.getSystemPrompt();
 		if (current.some(part => part.includes("tgrep_search_code"))) return undefined;
 		return { systemPrompt: [...current, GUIDANCE] };
 	});
 }
 
-function cwdOf(ctx: ContextSlice): string {
-	return ctx.cwd && ctx.cwd.length > 0 ? ctx.cwd : process.cwd();
-}
-
-/** Index directories this process holds a lease on, released at shutdown. */
-const leased = new Set<string>();
-
-/**
- * Claims the service for this process and keeps the lease fresh. Without the
- * heartbeat, an exiting peer would read a live session as a crash after the TTL.
- */
-function lease(indexDir: string, ctx: ContextSlice): void {
-	if (leased.has(indexDir)) {
-		refreshLease(indexDir);
-		return;
-	}
-	claimLease(indexDir);
-	leased.add(indexDir);
-	ctx.setInterval?.(() => refreshLease(indexDir), LEASE_HEARTBEAT_MS);
-}
-
-async function warm(pi: PiSlice, ctx: ContextSlice): Promise<void> {
+async function warm(pi: PiSlice, ctx: ContextSlice, lease: (indexDir: string, ctx: ContextSlice) => void): Promise<void> {
 	try {
-		const prepared = prepare(cwdOf(ctx));
+		const prepared = prepare(ctx.cwd || process.cwd());
 		lease(prepared.indexDir, ctx);
 		await ensureServer(prepared);
 	} catch (error) {
@@ -149,9 +158,10 @@ async function runTool(
 	name: ToolName,
 	rawArgs: unknown,
 	ctx: ContextSlice,
-	signal?: AbortSignal,
+	signal: AbortSignal | undefined,
+	lease: (indexDir: string, ctx: ContextSlice) => void,
 ): Promise<ToolResult> {
-	const prepared = prepare(cwdOf(ctx));
+		const prepared = prepare(ctx.cwd || process.cwd());
 	lease(prepared.indexDir, ctx);
 	const { args, outcome } = await runQuery(prepared, name, rawArgs, signal);
 	return {

@@ -7,7 +7,8 @@
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { existsSync, mkdirSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { TgrepError, fnmatch, resolveInside, validateArgs } from "../src/args";
@@ -40,6 +41,16 @@ async function waitForStart(indexDir: string): Promise<boolean> {
 		Bun.sleepSync(100);
 	}
 	return false;
+}
+
+/** Waits for a session's lease file, which `warm` writes before starting the server. */
+async function waitForLease(indexDir: string, owner: string): Promise<void> {
+	const file = join(dirname(indexDir), "leases", `${owner}.json`);
+	for (let attempt = 0; attempt < 100; attempt += 1) {
+		if (existsSync(file)) return;
+		Bun.sleepSync(50);
+	}
+	throw new Error(`lease for ${owner} did not appear`);
 }
 
 /** A throwaway repository: the shared fixture stays read-only for other tests. */
@@ -152,14 +163,14 @@ describe("repository and service state", () => {
 	it("stops the service once the last lease is released", async () => {
 		const repo = makeRepo("omp-tgrep-lease");
 		const prepared = prepare(repo);
-		claimLease(prepared.indexDir);
+		claimLease(prepared.indexDir, "lease-test");
 		expect(await ensureServer(prepared, 15_000)).not.toBeNull();
-		await releaseLeases([prepared.indexDir]);
+		await releaseLeases([prepared.indexDir], "lease-test");
 		expect(await waitForStop(prepared.indexDir)).toBe(true);
 		// The kill leaves serve.json behind; a later session must still start.
-		claimLease(prepared.indexDir);
+		claimLease(prepared.indexDir, "lease-test");
 		expect(await ensureServer(prepared, 15_000)).not.toBeNull();
-		await releaseLeases([prepared.indexDir]);
+		await releaseLeases([prepared.indexDir], "lease-test");
 		expect(await waitForStop(prepared.indexDir)).toBe(true);
 		// Windows keeps the served root locked for as long as the service lives.
 		removeRepo(repo);
@@ -168,18 +179,65 @@ describe("repository and service state", () => {
 	it("keeps the service while a peer lease is live", async () => {
 		const repo = makeRepo("omp-tgrep-peer");
 		const prepared = prepare(repo);
-		claimLease(prepared.indexDir);
+		claimLease(prepared.indexDir, "lease-test");
 		expect(await ensureServer(prepared, 15_000)).not.toBeNull();
-		const peer = join(dirname(prepared.indexDir), "leases", `${process.ppid}.json`);
+		const peer = join(dirname(prepared.indexDir), "leases", "peer-session.json");
 		mkdirSync(dirname(peer), { recursive: true });
-		writeFileSync(peer, "");
-		await releaseLeases([prepared.indexDir]);
+		writeFileSync(peer, JSON.stringify({ pid: process.ppid }));
+		await releaseLeases([prepared.indexDir], "lease-test");
 		expect(await serverStatus(prepared.indexDir)).not.toBeNull();
 		rmSync(peer, { force: true });
-		await releaseLeases([prepared.indexDir]);
+		await releaseLeases([prepared.indexDir], "lease-test");
 		expect(await waitForStop(prepared.indexDir)).toBe(true);
 		removeRepo(repo);
 	}, 30_000);
+
+	/**
+	 * Serves one canned status reply on a free port while `body` runs, so a test
+	 * can point serve.json at a port that is not tgrep.
+	 */
+	async function withFakeServer(reply: string, body: (port: number) => Promise<void>): Promise<void> {
+		const listener = createServer(socket => {
+			socket.on("data", () => socket.write(reply));
+		});
+		const { promise: listening, resolve: listeningResolve } = Promise.withResolvers<void>();
+		listener.listen(0, "127.0.0.1", listeningResolve);
+		await listening;
+		const address = listener.address();
+		const port = typeof address === "object" && address !== null ? address.port : 0;
+		try {
+			await body(port);
+		} finally {
+			const { promise: closed, resolve: closedResolve } = Promise.withResolvers<void>();
+			listener.close(() => closedResolve());
+			await closed;
+		}
+	}
+
+	it("ignores a server whose instance differs from serve.json", async () => {
+		const repo = makeRepo("omp-tgrep-instance");
+		const prepared = prepare(repo);
+		mkdirSync(prepared.indexDir, { recursive: true });
+		await withFakeServer('{"instance":"stranger","jsonrpc":"2.0","id":1,"result":{"num_files":1}}\n', async port => {
+			writeFileSync(join(prepared.indexDir, "serve.json"), JSON.stringify({ pid: process.pid, port, instance: "ours" }));
+			expect(await serverStatus(prepared.indexDir)).toBeNull();
+			writeFileSync(join(prepared.indexDir, "serve.json"), JSON.stringify({ pid: process.pid, port, instance: "stranger" }));
+			expect(await serverStatus(prepared.indexDir)).toEqual({ num_files: 1 });
+		});
+		removeRepo(repo);
+	});
+
+	it("ignores a serve.json whose recorded pid is gone", async () => {
+		const repo = makeRepo("omp-tgrep-dead-pid");
+		const prepared = prepare(repo);
+		mkdirSync(prepared.indexDir, { recursive: true });
+		const dead = spawnSync(process.execPath, ["-e", ""], { windowsHide: true });
+		await withFakeServer('{"jsonrpc":"2.0","id":1,"result":{"num_files":1}}\n', async port => {
+			writeFileSync(join(prepared.indexDir, "serve.json"), JSON.stringify({ pid: dead.pid, port }));
+			expect(await serverStatus(prepared.indexDir)).toBeNull();
+		});
+		removeRepo(repo);
+	});
 
 	it("starts a shared service and routes indexed queries through it", async () => {
 		const prepared = prepare(ROOT);
@@ -286,6 +344,12 @@ describe("extension wiring", () => {
 		return { tools, handlers };
 	}
 
+	const sessionCtx = (cwd: string, sessionId = "session-test"): { cwd: string; setInterval: () => void; sessionManager: { getSessionId(): string } } => ({
+		cwd,
+		setInterval() {},
+		sessionManager: { getSessionId: () => sessionId },
+	});
+
 	test("registers both top-level read-only tools", () => {
 		const { tools } = load();
 		expect([...tools.keys()].sort()).toEqual(["tgrep_find_files", "tgrep_search_code"]);
@@ -300,9 +364,7 @@ describe("extension wiring", () => {
 		const { tools } = load();
 		const result = await tools
 			.get("tgrep_search_code")!
-			.execute("call-1", { pattern: "needle", freshness: "current", context_lines: 0 }, undefined, undefined, {
-				cwd: FIXTURE,
-			});
+			.execute("call-1", { pattern: "needle", freshness: "current", context_lines: 0 }, undefined, undefined, sessionCtx(FIXTURE));
 		expect(result.content[0].text).toContain("src/app.ts:1:const needle = 1;");
 		expect(result.useless).toBe(false);
 	});
@@ -311,7 +373,7 @@ describe("extension wiring", () => {
 		const { tools } = load();
 		const result = await tools
 			.get("tgrep_find_files")!
-			.execute("call-2", { pattern: "*.rs", freshness: "current" }, undefined, undefined, { cwd: FIXTURE });
+			.execute("call-2", { pattern: "*.rs", freshness: "current" }, undefined, undefined, sessionCtx(FIXTURE));
 		expect(result.content[0].text).toContain("no files match");
 		expect(result.useless).toBe(true);
 	});
@@ -321,7 +383,7 @@ describe("extension wiring", () => {
 		const run = async (name: string, params: Record<string, unknown>) =>
 			(await tools
 				.get(name)!
-				.execute("call-trunc", { ...params, max_results: 1, freshness: "current" }, undefined, undefined, { cwd: FIXTURE }))
+				.execute("call-trunc", { ...params, max_results: 1, freshness: "current" }, undefined, undefined, sessionCtx(FIXTURE)))
 				.content[0].text;
 
 		// find_files has no file_types, glob or context rows to narrow by.
@@ -341,16 +403,16 @@ describe("extension wiring", () => {
 	test("appends search guidance once per prompt", async () => {
 		const { handlers } = load();
 		const handler = handlers.get("before_agent_start")!;
-		const first = (await handler({}, { getSystemPrompt: () => ["base"] })) as { systemPrompt: string[] };
+		const first = (await handler({ systemPrompt: ["base"] }, { getSystemPrompt: () => ["other"] })) as { systemPrompt: string[] };
 		expect(first.systemPrompt[0]).toBe("base");
 		expect(first.systemPrompt[1]).toContain("tgrep_search_code");
-		expect(await handler({}, { getSystemPrompt: () => first.systemPrompt })).toBeUndefined();
+		expect(await handler({ systemPrompt: first.systemPrompt }, { getSystemPrompt: () => [] })).toBeUndefined();
 	});
 
 	it("prewarms on session start without throwing", async () => {
 		const { handlers } = load();
 		expect(handlers.has("session_start")).toBe(true);
-		await handlers.get("session_start")!({}, { cwd: ROOT });
+		await handlers.get("session_start")!({}, sessionCtx(ROOT));
 	});
 
 	it("stops its service when the session shuts down", async () => {
@@ -358,9 +420,46 @@ describe("extension wiring", () => {
 		expect(handlers.has("session_shutdown")).toBe(true);
 		const repo = makeRepo("omp-tgrep-shutdown");
 		const prepared = prepare(repo);
-		await handlers.get("session_start")!({}, { cwd: repo });
+		await handlers.get("session_start")!({}, sessionCtx(repo));
 		expect(await waitForStart(prepared.indexDir)).toBe(true);
-		await handlers.get("session_shutdown")!({}, { cwd: repo });
+		await handlers.get("session_shutdown")!({}, sessionCtx(repo));
+		expect(await waitForStop(prepared.indexDir)).toBe(true);
+		removeRepo(repo);
+	}, 30_000);
+
+	it("releases only its own session's index on shutdown", async () => {
+		const first = load();
+		const second = load();
+		const repoA = makeRepo("omp-tgrep-session-a");
+		const repoB = makeRepo("omp-tgrep-session-b");
+		const preparedA = prepare(repoA);
+		const preparedB = prepare(repoB);
+		await first.handlers.get("session_start")!({}, sessionCtx(repoA));
+		await second.handlers.get("session_start")!({}, sessionCtx(repoB));
+		expect(await waitForStart(preparedA.indexDir)).toBe(true);
+		expect(await waitForStart(preparedB.indexDir)).toBe(true);
+		await first.handlers.get("session_shutdown")!({}, sessionCtx(repoA));
+		expect(await waitForStop(preparedA.indexDir)).toBe(true);
+		expect(await serverStatus(preparedB.indexDir)).not.toBeNull();
+		await second.handlers.get("session_shutdown")!({}, sessionCtx(repoB));
+		expect(await waitForStop(preparedB.indexDir)).toBe(true);
+		removeRepo(repoA);
+		removeRepo(repoB);
+	}, 30_000);
+
+	it("keeps the service while a same-repo peer session lives", async () => {
+		const first = load();
+		const second = load();
+		const repo = makeRepo("omp-tgrep-peer-session");
+		const prepared = prepare(repo);
+		await first.handlers.get("session_start")!({}, sessionCtx(repo, "session-a"));
+		await second.handlers.get("session_start")!({}, sessionCtx(repo, "session-b"));
+		await waitForLease(prepared.indexDir, "session-a");
+		await waitForLease(prepared.indexDir, "session-b");
+		expect(await waitForStart(prepared.indexDir)).toBe(true);
+		await first.handlers.get("session_shutdown")!({}, sessionCtx(repo, "session-a"));
+		expect(await serverStatus(prepared.indexDir)).not.toBeNull();
+		await second.handlers.get("session_shutdown")!({}, sessionCtx(repo, "session-b"));
 		expect(await waitForStop(prepared.indexDir)).toBe(true);
 		removeRepo(repo);
 	}, 30_000);

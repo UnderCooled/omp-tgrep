@@ -71,7 +71,7 @@ One indexed service is kept per (repository root, index flags):
 
 ```text
 <cache>/tgrep-agent/<key>/index/      index, serve.json, serve.lock
-<cache>/tgrep-agent/<key>/leases/     one lease per live omp process
+<cache>/tgrep-agent/<key>/leases/     one lease per live omp session
 <cache>/tgrep-agent/<key>/serve.log   server diagnostics
 ```
 
@@ -80,10 +80,15 @@ This plugin keeps its own cache key: a pi or Codex install of the same
 repository runs a separate service.
 
 Concurrent sessions share one server, so it outlives any single session. Each
-process writes a lease, refreshes it every 30 s, and removes it on
+session writes a lease named by its omp session id (a parent session and its
+subagents are distinct), refreshes it every 30 s, and removes it on
 `session_shutdown`; the last lease to go stops the server. A live peer's lease
 keeps an exiting session from taking its index, and a lease older than 10
 minutes is treated as a crash and cleaned up.
+
+A `serve.json` whose recorded pid is gone, or whose `instance` does not match
+the server answering on its port, is treated as absent: a stale record left by
+a killed server must not direct a query or a shutdown at a reused port.
 
 Stopping the server matters on Windows: `tgrep serve` pins the repository root
 with a directory handle that denies deletion, so a server left running keeps
