@@ -8,7 +8,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createServer } from "node:net";
-import { existsSync, mkdirSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { TgrepError, fnmatch, resolveInside, validateArgs } from "../src/args";
@@ -344,10 +344,20 @@ describe("extension wiring", () => {
 		return { tools, handlers };
 	}
 
-	const sessionCtx = (cwd: string, sessionId = "session-test"): { cwd: string; setInterval: () => void; sessionManager: { getSessionId(): string } } => ({
+	const sessionCtx = (
+		cwd: string,
+		sessionId = "session-test",
+		kind: "main" | "sub" = "main",
+	): {
+		cwd: string;
+		setInterval: () => void;
+		sessionManager: { getSessionId(): string };
+		agent: { kind: "main" | "sub" };
+	} => ({
 		cwd,
 		setInterval() {},
 		sessionManager: { getSessionId: () => sessionId },
+		agent: { kind },
 	});
 
 	test("registers both top-level read-only tools", () => {
@@ -423,6 +433,66 @@ describe("extension wiring", () => {
 		await handlers.get("session_start")!({}, sessionCtx(repo));
 		expect(await waitForStart(prepared.indexDir)).toBe(true);
 		await handlers.get("session_shutdown")!({}, sessionCtx(repo));
+		expect(await waitForStop(prepared.indexDir)).toBe(true);
+		removeRepo(repo);
+	}, 30_000);
+
+	it("releases a finished subagent's lease and stops its server", async () => {
+		const { handlers } = load();
+		const repo = makeRepo("omp-tgrep-subagent-end");
+		const prepared = prepare(repo);
+		const ctx = sessionCtx(repo, "sub-session", "sub");
+		await handlers.get("session_start")!({}, ctx);
+		expect(await waitForStart(prepared.indexDir)).toBe(true);
+		await waitForLease(prepared.indexDir, "sub-session");
+		await handlers.get("agent_end")!({ type: "agent_end" }, ctx);
+		expect(await waitForStop(prepared.indexDir)).toBe(true);
+		expect(existsSync(join(dirname(prepared.indexDir), "leases", "sub-session.json"))).toBe(false);
+		const { pid } = JSON.parse(readFileSync(join(prepared.indexDir, "serve.json"), "utf8")) as { pid?: number };
+		if (typeof pid !== "number") throw new Error("serve.json has no pid");
+		expect(() => process.kill(pid, 0)).toThrow();
+		removeRepo(repo);
+	}, 30_000);
+
+	it("releases a failed subagent's lease too", async () => {
+		const { handlers } = load();
+		const repo = makeRepo("omp-tgrep-subagent-failed");
+		const prepared = prepare(repo);
+		const ctx = sessionCtx(repo, "sub-session", "sub");
+		await handlers.get("session_start")!({}, ctx);
+		expect(await waitForStart(prepared.indexDir)).toBe(true);
+		await waitForLease(prepared.indexDir, "sub-session");
+		await handlers.get("agent_end")!({ type: "agent_end", messages: [{ role: "assistant", stopReason: "error" }] }, ctx);
+		expect(await waitForStop(prepared.indexDir)).toBe(true);
+		expect(existsSync(join(dirname(prepared.indexDir), "leases", "sub-session.json"))).toBe(false);
+		removeRepo(repo);
+	}, 30_000);
+
+	it("keeps a subagent's lease while its run continues", async () => {
+		const { handlers } = load();
+		const repo = makeRepo("omp-tgrep-subagent-continue");
+		const prepared = prepare(repo);
+		const ctx = sessionCtx(repo, "sub-session", "sub");
+		await handlers.get("session_start")!({}, ctx);
+		expect(await waitForStart(prepared.indexDir)).toBe(true);
+		await waitForLease(prepared.indexDir, "sub-session");
+		await handlers.get("agent_end")!({ type: "agent_end", willContinue: true }, ctx);
+		expect(await serverStatus(prepared.indexDir)).not.toBeNull();
+		await handlers.get("session_shutdown")!({}, ctx);
+		expect(await waitForStop(prepared.indexDir)).toBe(true);
+		removeRepo(repo);
+	}, 30_000);
+
+	it("keeps the main session's lease on agent_end", async () => {
+		const { handlers } = load();
+		const repo = makeRepo("omp-tgrep-main-end");
+		const prepared = prepare(repo);
+		const ctx = sessionCtx(repo, "main-session");
+		await handlers.get("session_start")!({}, ctx);
+		expect(await waitForStart(prepared.indexDir)).toBe(true);
+		await handlers.get("agent_end")!({ type: "agent_end" }, ctx);
+		expect(await serverStatus(prepared.indexDir)).not.toBeNull();
+		await handlers.get("session_shutdown")!({}, ctx);
 		expect(await waitForStop(prepared.indexDir)).toBe(true);
 		removeRepo(repo);
 	}, 30_000);

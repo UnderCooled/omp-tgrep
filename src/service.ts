@@ -234,17 +234,20 @@ export async function releaseLeases(indexDirs: Iterable<string>, owner: string):
 }
 
 /** The running server's serve.json, or empty fields when it is absent or corrupt. */
-function serveInfo(indexDir: string): { pid?: number; port?: number; instance?: string } {
+function serveInfo(indexDir: string): { pid?: number; port?: number; instance?: string; authorization?: string } {
 	try {
 		const info = JSON.parse(readFileSync(join(indexDir, "serve.json"), "utf8")) as {
 			pid?: unknown;
 			port?: unknown;
 			instance?: unknown;
+			authorization?: unknown;
 		};
 		return {
 			pid: typeof info.pid === "number" ? info.pid : undefined,
 			port: typeof info.port === "number" ? info.port : undefined,
 			instance: typeof info.instance === "string" ? info.instance : undefined,
+			// tgrep 1.3.4+ rejects every request without the token it wrote here.
+			authorization: typeof info.authorization === "string" ? info.authorization : undefined,
 		};
 	} catch {
 		return {};
@@ -255,10 +258,23 @@ function serveInfo(indexDir: string): { pid?: number; port?: number; instance?: 
  * Terminates the service recorded in serve.json. Windows turns SIGTERM into
  * TerminateProcess, so serve.json is left behind; it is ignored by
  * serverStatus (nothing answers) and overwritten by the next start.
+ *
+ * `taskkill /T /F` is used on Windows because a `tgrep` on PATH is often a
+ * launcher shim that spawns the real server, and a graceful SIGTERM can leave
+ * the tree alive while its listening socket is already closed — the exact
+ * state that keeps the served root locked after a subagent exits.
  */
 export function stopServer(indexDir: string): void {
 	const { pid } = serveInfo(indexDir);
 	if (pid === undefined) return;
+	if (process.platform === "win32") {
+		const killed = spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
+			stdio: "ignore",
+			windowsHide: true,
+		});
+		if (!killed.error && killed.status === 0) return;
+		// taskkill missing or refused: fall back to the signal below.
+	}
 	try {
 		process.kill(pid);
 	} catch {
@@ -268,7 +284,7 @@ export function stopServer(indexDir: string): void {
 
 /** The running server's /status reply, or null when none is answering. */
 export function serverStatus(indexDir: string, timeoutMs = 300): Promise<Record<string, unknown> | null> {
-	const { pid, port, instance } = serveInfo(indexDir);
+	const { pid, port, instance, authorization } = serveInfo(indexDir);
 	if (port === undefined) return Promise.resolve(null);
 	// A stale record can outlive its server; never query or kill a reused port.
 	if (pid !== undefined && !pidAlive(pid)) return Promise.resolve(null);
@@ -285,7 +301,11 @@ export function serverStatus(indexDir: string, timeoutMs = 300): Promise<Record<
 	socket.setTimeout(timeoutMs, () => finish(null));
 	socket.on("error", () => finish(null));
 	socket.on("close", () => finish(null));
-	socket.on("connect", () => socket.write('{"jsonrpc":"2.0","id":1,"method":"status"}\n'));
+	socket.on("connect", () => {
+		const request: Record<string, unknown> = { jsonrpc: "2.0", id: 1, method: "status" };
+		if (authorization !== undefined) request.authorization = authorization;
+		socket.write(`${JSON.stringify(request)}\n`);
+	});
 	socket.on("data", chunk => {
 		buffer += chunk.toString("utf8");
 		const newline = buffer.indexOf("\n");

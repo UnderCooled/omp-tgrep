@@ -82,9 +82,12 @@ repository runs a separate service.
 Concurrent sessions share one server, so it outlives any single session. Each
 session writes a lease named by its omp session id (a parent session and its
 subagents are distinct), refreshes it every 30 s, and removes it on
-`session_shutdown`; the last lease to go stops the server. A live peer's lease
-keeps an exiting session from taking its index, and a lease older than 10
-minutes is treated as a crash and cleaned up.
+`session_shutdown`; the last lease to go stops the server. A subagent also
+releases its lease when its run ends, successfully or with an error
+(`agent_end` without a continuation), because a kept-alive subagent is parked
+rather than shut down and would otherwise hold the lease until the parent
+exits. A live peer's lease keeps an exiting session from taking its index, and
+a lease older than 10 minutes is treated as a crash and cleaned up.
 
 A `serve.json` whose recorded pid is gone, or whose `instance` does not match
 the server answering on its port, is treated as absent: a stale record left by

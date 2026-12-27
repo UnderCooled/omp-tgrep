@@ -27,6 +27,8 @@ interface ContextSlice {
 	getSystemPrompt(): string[];
 	/** Identifies the session for lease files, so two sessions of one process stay distinct. */
 	sessionManager: { getSessionId(): string };
+	/** Tells a subagent session from the top-level one, so only the former releases on agent_end. */
+	agent: { kind: "main" | "sub" };
 	/** Managed timer: unref'd and auto-cleared on session_shutdown. */
 	setInterval(callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]): Timer;
 }
@@ -58,6 +60,11 @@ interface ToolDefinitionSlice {
 interface BeforeAgentStartEventSlice {
 	systemPrompt: string[];
 }
+/** The terminal-settle flags of an agent_end event. */
+interface AgentEndEventSlice {
+	willContinue?: boolean;
+	awaitingAsyncWork?: boolean;
+}
 interface PiSlice {
 	registerTool(tool: ToolDefinitionSlice): void;
 	on(event: string, handler: (event: unknown, ctx: ContextSlice) => unknown): void;
@@ -83,6 +90,8 @@ const FIND_DESCRIPTION =
 export default function tgrepExtension(pi: PiSlice): void {
 	/** Index directories this session holds a lease on, released at shutdown. */
 	const leased = new Set<string>();
+	/** Heartbeat timer per leased index, cleared when the lease is released. */
+	const heartbeats = new Map<string, Timer>();
 	/** The omp session id, or the process id when the host reports none. */
 	const sessionId = (ctx: ContextSlice): string => ctx.sessionManager.getSessionId() || String(process.pid);
 	/**
@@ -97,7 +106,24 @@ export default function tgrepExtension(pi: PiSlice): void {
 		}
 		claimLease(indexDir, owner);
 		leased.add(indexDir);
-		ctx.setInterval(() => refreshLease(indexDir, owner), LEASE_HEARTBEAT_MS);
+		heartbeats.set(indexDir, ctx.setInterval(() => refreshLease(indexDir, owner), LEASE_HEARTBEAT_MS));
+	};
+
+	/**
+	 * Drops this session's leases. A later query re-claims on demand, so this is
+	 * safe both at shutdown and when a parked subagent's run ends.
+	 */
+	const release = async (ctx: ContextSlice): Promise<void> => {
+		const indexDirs = [...leased];
+		if (indexDirs.length === 0) return;
+		for (const indexDir of indexDirs) {
+			// A parked subagent outlives its run, so the heartbeat must stop now:
+			// left running it would re-create the lease it just released.
+			clearInterval(heartbeats.get(indexDir));
+			heartbeats.delete(indexDir);
+			leased.delete(indexDir);
+		}
+		await releaseLeases(indexDirs, sessionId(ctx));
 	};
 
 	pi.registerTool({
@@ -130,8 +156,14 @@ export default function tgrepExtension(pi: PiSlice): void {
 	});
 
 	// Peers share the server, so only the last session to leave stops it.
-	pi.on("session_shutdown", (_event, ctx) => {
-		releaseLeases(leased, sessionId(ctx));
+	pi.on("session_shutdown", (_event, ctx) => release(ctx));
+
+	// A finished subagent releases now: a kept-alive subagent is parked, not
+	// shut down, so session_shutdown would not fire until the parent exits.
+	pi.on("agent_end", async (event, ctx) => {
+		const { willContinue, awaitingAsyncWork } = event as AgentEndEventSlice;
+		if (ctx.agent.kind !== "sub" || willContinue || awaitingAsyncWork) return;
+		await release(ctx);
 	});
 
 	// Handlers chain from the current base prompt; `systemPrompt` replaces it.
